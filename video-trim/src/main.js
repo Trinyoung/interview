@@ -6,9 +6,14 @@ const app = document.querySelector('#app')
 
 app.innerHTML = `
   <header class="top">
-    <h1>视频剪切</h1>
-    <p>打开一段视频，设定开始和结束时间，导出这一段。文件只在你的浏览器里处理。</p>
+    <h1>视频剪切与拼接</h1>
+    <p>可以剪切一段视频，或把多段视频按顺序接成一段。文件只在你的浏览器里处理。</p>
   </header>
+
+  <div class="modes">
+    <button type="button" class="primary" id="mode-trim">剪切</button>
+    <button type="button" id="mode-concat">拼接</button>
+  </div>
 
   <section class="card" id="picker-card">
     <label class="drop" id="drop">
@@ -79,6 +84,31 @@ app.innerHTML = `
       <a class="file-btn" id="download" download>下载剪切后的视频</a>
     </div>
   </section>
+
+  <section class="card hidden" id="concat-card">
+    <label class="drop" id="concat-drop">
+      <strong>选择或拖入多段视频</strong>
+      <span>至少两段。可一次选多个，也可分几次加入</span>
+      <input id="concat-file" type="file" accept="video/*,.mp4,.webm,.mov,.m4v,.mkv,.ogg" multiple hidden />
+    </label>
+    <p class="hint">按下面的顺序首尾相接，导出一个 MP4。尺寸或比例不同时，以第一段的画面大小为准，其他段等比缩放，空出的地方补黑边。没有声音的片段会补上同等长度的静音，各段声音按顺序接上，不会叠在一起。没有转场。</p>
+    <ol class="clip-list" id="clip-list"></ol>
+    <video id="concat-preview" controls playsinline class="hidden"></video>
+    <div class="actions">
+      <button type="button" class="primary" id="concat-run">拼接并下载</button>
+      <button type="button" id="concat-clear">清空列表</button>
+    </div>
+    <div class="progress hidden" id="concat-progress"><i id="concat-bar"></i></div>
+    <p class="status" id="concat-status"></p>
+  </section>
+
+  <section class="card result hidden" id="concat-result">
+    <strong>拼接结果</strong>
+    <video id="concat-result-player" controls playsinline></video>
+    <div class="row">
+      <a class="file-btn" id="concat-download" download>下载拼接后的视频</a>
+    </div>
+  </section>
 `
 
 const fileInput = document.querySelector('#file')
@@ -121,6 +151,7 @@ let duration = 0
 let start = 0
 let end = 0
 let cutting = false
+let joining = false
 let cropOn = false
 let cropPx = 0
 let detecting = false
@@ -267,14 +298,20 @@ async function openFile(file) {
   setStatus(pickStatus, '')
 }
 
-async function ensureFfmpeg() {
+async function ensureFfmpeg(statusTarget = statusEl) {
   if (ffmpegReady) return
-  setStatus(statusEl, '正在加载剪切引擎，首次可能需要一点时间…')
+  setStatus(statusTarget, '正在加载处理引擎，首次可能需要一点时间…')
   ffmpeg.on('progress', ({ progress: p }) => {
-    if (!cutting) return
+    if (!cutting && !joining) return
     const pct = Math.max(0, Math.min(100, Math.round((p || 0) * 100)))
-    bar.style.width = `${pct}%`
-    setStatus(statusEl, `正在剪切… ${pct}%`)
+    if (cutting) {
+      bar.style.width = `${pct}%`
+      setStatus(statusEl, `正在剪切… ${pct}%`)
+    }
+    if (joining) {
+      concatBar.style.width = `${pct}%`
+      setStatus(concatStatus, `正在拼接… ${pct}%`)
+    }
   })
   await ffmpeg.load({
     coreURL: new URL('/ffmpeg/ffmpeg-core.js', window.location.origin).href,
@@ -616,3 +653,351 @@ cropRange.addEventListener('input', () => {
 })
 player.addEventListener('loadeddata', () => syncCropUi())
 window.addEventListener('resize', () => syncCropUi())
+
+const modeTrim = document.querySelector('#mode-trim')
+const modeConcat = document.querySelector('#mode-concat')
+const pickerCard = document.querySelector('#picker-card')
+const concatCard = document.querySelector('#concat-card')
+const concatDrop = document.querySelector('#concat-drop')
+const concatFile = document.querySelector('#concat-file')
+const clipList = document.querySelector('#clip-list')
+const concatPreview = document.querySelector('#concat-preview')
+const concatRun = document.querySelector('#concat-run')
+const concatClear = document.querySelector('#concat-clear')
+const concatStatus = document.querySelector('#concat-status')
+const concatProgress = document.querySelector('#concat-progress')
+const concatBar = document.querySelector('#concat-bar')
+const concatResult = document.querySelector('#concat-result')
+const concatResultPlayer = document.querySelector('#concat-result-player')
+const concatDownload = document.querySelector('#concat-download')
+
+const clips = []
+let concatPreviewUrl = ''
+let concatResultUrl = ''
+let selectedClip = -1
+
+function evenSize(n) {
+  const v = Math.max(2, Math.round(Number(n) || 0))
+  return v % 2 ? v - 1 : v
+}
+
+function looksLikeVideo(file) {
+  return (
+    (file.type && file.type.startsWith('video/')) ||
+    /\.(mp4|webm|mov|m4v|mkv|ogg|ogv|avi)$/i.test(file.name || '')
+  )
+}
+
+function probeClip(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file)
+    const video = document.createElement('video')
+    video.preload = 'metadata'
+    video.muted = true
+    video.playsInline = true
+    const done = (fn) => {
+      video.removeAttribute('src')
+      video.load()
+      URL.revokeObjectURL(url)
+      fn()
+    }
+    video.addEventListener('loadedmetadata', () => {
+      const duration = video.duration
+      const width = video.videoWidth
+      const height = video.videoHeight
+      if (!Number.isFinite(duration) || duration <= 0 || !width || !height) {
+        done(() => reject(new Error('meta')))
+        return
+      }
+      done(() => resolve({ duration, width, height }))
+    })
+    video.addEventListener('error', () => done(() => reject(new Error('play'))))
+    video.src = url
+  })
+}
+
+function setMode(mode) {
+  const concat = mode === 'concat'
+  modeTrim.classList.toggle('primary', !concat)
+  modeConcat.classList.toggle('primary', concat)
+  pickerCard.classList.toggle('hidden', concat)
+  concatCard.classList.toggle('hidden', !concat)
+  if (concat) {
+    editor.classList.add('hidden')
+    result.classList.add('hidden')
+    player.pause()
+  } else {
+    concatResult.classList.add('hidden')
+    concatPreview.pause()
+    if (sourceFile) editor.classList.remove('hidden')
+  }
+}
+
+function renderClips() {
+  clipList.innerHTML = clips
+    .map(
+      (clip, i) => `
+      <li>
+        <span class="clip-index">${i + 1}</span>
+        <span class="clip-name">${escapeHtml(clip.file.name)}</span>
+        <span class="clip-meta">${clip.width}×${clip.height} · ${formatTime(clip.duration)}</span>
+        <div class="clip-actions">
+          <button type="button" data-act="preview" data-i="${i}">预览</button>
+          <button type="button" data-act="up" data-i="${i}" ${i === 0 ? 'disabled' : ''}>上移</button>
+          <button type="button" data-act="down" data-i="${i}" ${i === clips.length - 1 ? 'disabled' : ''}>下移</button>
+          <button type="button" data-act="remove" data-i="${i}">移除</button>
+        </div>
+      </li>`,
+    )
+    .join('')
+}
+
+function escapeHtml(text) {
+  return String(text)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+}
+
+function previewClip(index) {
+  const clip = clips[index]
+  if (!clip) return
+  selectedClip = index
+  revoke(concatPreviewUrl)
+  concatPreviewUrl = URL.createObjectURL(clip.file)
+  concatPreview.src = concatPreviewUrl
+  concatPreview.classList.remove('hidden')
+  concatPreview.addEventListener(
+    'loadeddata',
+    () => {
+      concatPreview.currentTime = 0.05
+    },
+    { once: true },
+  )
+}
+
+function clearConcatResult() {
+  concatResultPlayer.removeAttribute('src')
+  concatResultPlayer.load()
+  revoke(concatResultUrl)
+  concatResultUrl = ''
+  concatResult.classList.add('hidden')
+}
+
+async function addConcatFiles(fileList) {
+  const files = [...(fileList || [])]
+  if (!files.length) return
+  const errors = []
+  for (const file of files) {
+    if (!looksLikeVideo(file)) {
+      errors.push(`${file.name} 不是可识别的视频文件，无法拼接。`)
+      continue
+    }
+    try {
+      const info = await probeClip(file)
+      clips.push({ file, ...info })
+    } catch {
+      errors.push(`${file.name} 浏览器无法播放，因此不能拼接。`)
+    }
+  }
+  renderClips()
+  if (clips.length && selectedClip < 0) previewClip(0)
+  if (errors.length) setStatus(concatStatus, errors.join(' '), 'error')
+  else setStatus(concatStatus, clips.length < 2 ? '请至少加入两段视频。' : '')
+  concatFile.value = ''
+}
+
+function moveClip(index, dir) {
+  const next = index + dir
+  if (next < 0 || next >= clips.length) return
+  const [clip] = clips.splice(index, 1)
+  clips.splice(next, 0, clip)
+  if (selectedClip === index) selectedClip = next
+  else if (selectedClip === next) selectedClip = index
+  renderClips()
+}
+
+async function clipHasAudio(name) {
+  const probeName = `${name}.txt`
+  try {
+    await ffmpeg.ffprobe([
+      '-v',
+      'error',
+      '-select_streams',
+      'a:0',
+      '-show_entries',
+      'stream=codec_type',
+      '-of',
+      'csv=p=0',
+      name,
+      '-o',
+      probeName,
+    ])
+    const text = String(await ffmpeg.readFile(probeName, 'utf8') || '')
+    return text.includes('audio')
+  } catch {
+    return false
+  } finally {
+    try {
+      await ffmpeg.deleteFile(probeName)
+    } catch {}
+  }
+}
+
+async function joinClips() {
+  if (joining || cutting) return
+  if (clips.length < 2) {
+    setStatus(concatStatus, '请至少加入两段视频后再拼接。', 'error')
+    return
+  }
+
+  joining = true
+  concatRun.disabled = true
+  concatClear.disabled = true
+  concatProgress.classList.remove('hidden')
+  concatBar.style.width = '0%'
+  clearConcatResult()
+
+  const names = []
+  try {
+    await ensureFfmpeg(concatStatus)
+    const width = evenSize(clips[0].width)
+    const height = evenSize(clips[0].height)
+    const audioFlags = []
+
+    for (let i = 0; i < clips.length; i++) {
+      const name = `join${i}.${extOf(clips[i].file)}`
+      names.push(name)
+      setStatus(concatStatus, `正在读取第 ${i + 1} 段…`)
+      await ffmpeg.writeFile(name, await fetchFile(clips[i].file))
+      audioFlags.push(await clipHasAudio(name))
+    }
+
+    const anyAudio = audioFlags.some(Boolean)
+    const filters = []
+    const maps = []
+    for (let i = 0; i < clips.length; i++) {
+      filters.push(
+        `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS[v${i}]`,
+      )
+      if (anyAudio) {
+        if (audioFlags[i]) {
+          filters.push(
+            `[${i}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${i}]`,
+          )
+        } else {
+          filters.push(
+            `anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration=${clips[i].duration.toFixed(3)},asetpts=PTS-STARTPTS[a${i}]`,
+          )
+        }
+        maps.push(`[v${i}][a${i}]`)
+      } else {
+        maps.push(`[v${i}]`)
+      }
+    }
+    filters.push(
+      `${maps.join('')}concat=n=${clips.length}:v=1:a=${anyAudio ? 1 : 0}[v]${anyAudio ? '[a]' : ''}`,
+    )
+
+    const args = []
+    for (const name of names) args.push('-i', name)
+    args.push('-filter_complex', filters.join(';'), '-map', '[v]')
+    if (anyAudio) args.push('-map', '[a]', '-c:a', 'aac', '-b:a', '160k')
+    else args.push('-an')
+    args.push(
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '18',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      'joined.mp4',
+    )
+
+    setStatus(concatStatus, '正在拼接…')
+    const code = await ffmpeg.exec(args)
+    if (code !== 0) throw new Error('exec')
+    const data = await ffmpeg.readFile('joined.mp4')
+    if (!data || !data.byteLength) throw new Error('empty')
+
+    revoke(concatResultUrl)
+    concatResultUrl = URL.createObjectURL(new Blob([data], { type: 'video/mp4' }))
+    concatResultPlayer.src = concatResultUrl
+    concatResultPlayer.addEventListener(
+      'loadeddata',
+      () => {
+        concatResultPlayer.currentTime = 0.05
+      },
+      { once: true },
+    )
+    concatDownload.href = concatResultUrl
+    concatDownload.download = '拼接.mp4'
+    concatResult.classList.remove('hidden')
+    concatBar.style.width = '100%'
+    setStatus(concatStatus, `已按当前顺序拼成 ${clips.length} 段，导出尺寸 ${width}×${height}。`, 'ok')
+    concatDownload.click()
+  } catch {
+    setStatus(concatStatus, '无法拼接这些文件。请确认每段都能在浏览器中播放，或换用常见格式后再试。', 'error')
+  } finally {
+    for (const name of names) {
+      try {
+        await ffmpeg.deleteFile(name)
+      } catch {}
+    }
+    try {
+      await ffmpeg.deleteFile('joined.mp4')
+    } catch {}
+    joining = false
+    concatRun.disabled = false
+    concatClear.disabled = false
+    concatProgress.classList.add('hidden')
+  }
+}
+
+modeTrim.addEventListener('click', () => setMode('trim'))
+modeConcat.addEventListener('click', () => setMode('concat'))
+concatFile.addEventListener('change', () => addConcatFiles(concatFile.files))
+concatDrop.addEventListener('dragover', (e) => {
+  e.preventDefault()
+  concatDrop.classList.add('drag')
+})
+concatDrop.addEventListener('dragleave', () => concatDrop.classList.remove('drag'))
+concatDrop.addEventListener('drop', (e) => {
+  e.preventDefault()
+  concatDrop.classList.remove('drag')
+  addConcatFiles(e.dataTransfer?.files)
+})
+clipList.addEventListener('click', (e) => {
+  const btn = e.target.closest('button')
+  if (!btn) return
+  const i = Number(btn.dataset.i)
+  if (btn.dataset.act === 'preview') previewClip(i)
+  if (btn.dataset.act === 'up') moveClip(i, -1)
+  if (btn.dataset.act === 'down') moveClip(i, 1)
+  if (btn.dataset.act === 'remove') {
+    clips.splice(i, 1)
+    if (selectedClip === i) {
+      selectedClip = -1
+      concatPreview.classList.add('hidden')
+      concatPreview.removeAttribute('src')
+    } else if (selectedClip > i) selectedClip -= 1
+    renderClips()
+  }
+})
+concatRun.addEventListener('click', () => joinClips())
+concatClear.addEventListener('click', () => {
+  clips.length = 0
+  selectedClip = -1
+  renderClips()
+  concatPreview.classList.add('hidden')
+  concatPreview.removeAttribute('src')
+  revoke(concatPreviewUrl)
+  concatPreviewUrl = ''
+  clearConcatResult()
+  setStatus(concatStatus, '')
+})
