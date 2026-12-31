@@ -48,16 +48,6 @@ body {
   line-height: 1.5;
 }
 
-.modes {
-  display: flex;
-  gap: 8px;
-  margin-top: 16px;
-}
-
-.modes button {
-  flex: 1;
-}
-
 .card {
   margin-top: 18px;
   background: var(--panel);
@@ -279,8 +269,7 @@ input[type="range"] {
   background: var(--accent);
 }
 
-.result video,
-#concat-preview {
+.result video {
   margin-top: 8px;
 }
 
@@ -300,6 +289,10 @@ input[type="range"] {
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--panel-2);
+}
+
+.clip-list li.selected {
+  border-color: var(--accent);
 }
 
 .clip-list .clip-index {
