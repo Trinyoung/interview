@@ -20,8 +20,22 @@ app.innerHTML = `
   </section>
 
   <section class="card hidden" id="editor">
-    <video id="player" controls playsinline></video>
+    <div class="stage" id="stage">
+      <video id="player" controls playsinline></video>
+      <div class="crop-mask hidden" id="crop-mask"><span>将裁掉</span></div>
+    </div>
     <p class="meta" id="meta"></p>
+
+    <div class="crop-box">
+      <button type="button" id="crop-toggle">一键去掉顶部状态栏</button>
+      <p class="hint">会裁掉画面最上方的一条，录屏状态、时间、电量等系统图标会一起去掉。这条带子里原本的画面内容也会被裁掉，不会补画，也不会改下面的画面。</p>
+      <div class="crop-controls hidden" id="crop-controls">
+        <label for="crop-range"><span>裁切高度</span><span id="crop-label">0 像素</span></label>
+        <input id="crop-range" type="range" min="2" max="2" step="2" value="2" />
+        <p class="hint" id="crop-note"></p>
+        <button type="button" id="crop-cancel">取消裁切状态栏</button>
+      </div>
+    </div>
 
     <div class="range-block">
       <label for="start-range"><span>开始</span><span id="start-label">00:00.000</span></label>
@@ -89,6 +103,14 @@ const bar = document.querySelector('#bar')
 const result = document.querySelector('#result')
 const resultPlayer = document.querySelector('#result-player')
 const download = document.querySelector('#download')
+const cropToggle = document.querySelector('#crop-toggle')
+const cropControls = document.querySelector('#crop-controls')
+const cropRange = document.querySelector('#crop-range')
+const cropLabel = document.querySelector('#crop-label')
+const cropNote = document.querySelector('#crop-note')
+const cropCancel = document.querySelector('#crop-cancel')
+const cropMask = document.querySelector('#crop-mask')
+const stage = document.querySelector('#stage')
 
 const ffmpeg = new FFmpeg()
 let ffmpegReady = false
@@ -99,6 +121,9 @@ let duration = 0
 let start = 0
 let end = 0
 let cutting = false
+let cropOn = false
+let cropPx = 0
+let detecting = false
 
 function formatTime(sec) {
   const s = Math.max(0, Number(sec) || 0)
@@ -159,6 +184,13 @@ function resetEditor() {
   duration = 0
   start = 0
   end = 0
+  cropOn = false
+  cropPx = 0
+  detecting = false
+  cropControls.classList.add('hidden')
+  cropMask.classList.add('hidden')
+  cropToggle.disabled = false
+  cropToggle.textContent = '一键去掉顶部状态栏'
   editor.classList.add('hidden')
   result.classList.add('hidden')
   progress.classList.add('hidden')
@@ -261,6 +293,7 @@ async function cutVideo() {
   cutting = true
   cutBtn.disabled = true
   resetBtn.disabled = true
+  cropToggle.disabled = true
   progress.classList.remove('hidden')
   bar.style.width = '0%'
   result.classList.add('hidden')
@@ -275,6 +308,8 @@ async function cutVideo() {
 
     const s = start.toFixed(3)
     const e = end.toFixed(3)
+    const crop = cropOn ? evenCrop(cropPx, player.videoHeight) : 0
+    const cropFilter = crop > 0 ? `,crop=iw:ih-${crop}:0:${crop}` : ''
     const encodeTail = [
       '-c:v',
       'libx264',
@@ -292,7 +327,7 @@ async function cutVideo() {
       '-i',
       inputName,
       '-filter_complex',
-      `[0:v]trim=start=${s}:end=${e},setpts=PTS-STARTPTS[v];[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS[a]`,
+      `[0:v]trim=start=${s}:end=${e},setpts=PTS-STARTPTS${cropFilter}[v];[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS[a]`,
       '-map',
       '[v]',
       '-map',
@@ -308,7 +343,7 @@ async function cutVideo() {
         '-i',
         inputName,
         '-vf',
-        `trim=start=${s}:end=${e},setpts=PTS-STARTPTS`,
+        `trim=start=${s}:end=${e},setpts=PTS-STARTPTS${cropFilter}`,
         '-an',
         ...encodeTail,
       ])
@@ -332,7 +367,13 @@ async function cutVideo() {
     download.download = `${base}-剪切.mp4`
     result.classList.remove('hidden')
     bar.style.width = '100%'
-    setStatus(statusEl, `已剪出 ${formatTime(start)} 到 ${formatTime(end)} 这一段。`, 'ok')
+    setStatus(
+      statusEl,
+      crop > 0
+        ? `已剪出 ${formatTime(start)} 到 ${formatTime(end)} 这一段，并裁掉顶部 ${crop} 像素。`
+        : `已剪出 ${formatTime(start)} 到 ${formatTime(end)} 这一段。`,
+      'ok',
+    )
     download.click()
   } catch {
     setStatus(statusEl, '无法剪切这个文件。请确认它能在浏览器中播放，或换一个常见格式后再试。', 'error')
@@ -346,8 +387,189 @@ async function cutVideo() {
     cutting = false
     cutBtn.disabled = false
     resetBtn.disabled = false
+    cropToggle.disabled = false
     progress.classList.add('hidden')
   }
+}
+
+function evenCrop(px, height) {
+  const max = Math.max(2, Math.floor((height - 2) / 2) * 2)
+  let n = Math.round(Number(px) || 0)
+  if (n % 2) n += 1
+  return clamp(n, 2, max)
+}
+
+function defaultCrop(width, height) {
+  const portrait = height >= width
+  const ratio = portrait ? 0.055 : 0.04
+  const minPx = portrait ? 36 : 24
+  return evenCrop(Math.max(minPx, Math.round(height * ratio)), height)
+}
+
+function syncCropUi() {
+  const height = player.videoHeight || 0
+  if (!cropOn || !height) {
+    cropMask.classList.add('hidden')
+    return
+  }
+  cropPx = evenCrop(cropPx, height)
+  cropRange.max = String(evenCrop(Math.floor(height * 0.18), height))
+  cropRange.value = String(cropPx)
+  cropLabel.textContent = `${cropPx} 像素`
+  const boxW = player.clientWidth
+  const boxH = player.clientHeight
+  const scale = Math.min(boxW / player.videoWidth, boxH / height)
+  const dispW = player.videoWidth * scale
+  const dispH = height * scale
+  const left = (boxW - dispW) / 2
+  const top = (boxH - dispH) / 2
+  cropMask.style.left = `${left}px`
+  cropMask.style.right = 'auto'
+  cropMask.style.top = `${top}px`
+  cropMask.style.width = `${dispW}px`
+  cropMask.style.height = `${Math.max(6, (cropPx / height) * dispH)}px`
+  cropMask.classList.remove('hidden')
+}
+
+function seekVideo(time) {
+  return new Promise((resolve, reject) => {
+    if (Math.abs((player.currentTime || 0) - time) < 0.001 && player.readyState >= 2) {
+      resolve()
+      return
+    }
+    const onSeeked = () => {
+      cleanup()
+      resolve()
+    }
+    const onError = () => {
+      cleanup()
+      reject(new Error('seek'))
+    }
+    const cleanup = () => {
+      player.removeEventListener('seeked', onSeeked)
+      player.removeEventListener('error', onError)
+    }
+    player.addEventListener('seeked', onSeeked)
+    player.addEventListener('error', onError)
+    player.currentTime = time
+  })
+}
+
+function rowMeans(data, w, h) {
+  const means = new Array(h)
+  for (let y = 0; y < h; y++) {
+    let r = 0
+    let g = 0
+    let b = 0
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4
+      r += data[i]
+      g += data[i + 1]
+      b += data[i + 2]
+    }
+    means[y] = [r / w, g / w, b / w]
+  }
+  return means
+}
+
+function colorDist(a, b) {
+  return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2])
+}
+
+function detectBarInFrame(image, w, h) {
+  const means = rowMeans(image.data, w, h)
+  const maxY = Math.min(h - 3, Math.floor(h * 0.16))
+  const minY = Math.max(3, Math.floor(h * 0.025))
+  const diffs = []
+  for (let y = 1; y <= maxY; y++) diffs[y] = colorDist(means[y], means[y - 1])
+  let bestY = 0
+  let best = 0
+  let sum = 0
+  let count = 0
+  for (let y = minY; y <= maxY; y++) {
+    sum += diffs[y]
+    count += 1
+    if (diffs[y] > best) {
+      best = diffs[y]
+      bestY = y
+    }
+  }
+  const avg = count ? sum / count : 0
+  const certain = bestY > 0 && best >= 18 && best >= avg * 1.8
+  return { y: bestY, certain }
+}
+
+async function detectStatusBar() {
+  const width = player.videoWidth
+  const height = player.videoHeight
+  const fallback = defaultCrop(width, height)
+  if (!width || !height) return { px: fallback, certain: false }
+
+  const sampleW = Math.min(width, 320)
+  const sampleH = Math.max(8, Math.round((height * sampleW) / width))
+  const canvas = document.createElement('canvas')
+  canvas.width = sampleW
+  canvas.height = sampleH
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  const saved = player.currentTime
+  const stamps = [0.05, duration * 0.35, duration * 0.7].map((t) =>
+    clamp(t, 0, Math.max(0, duration - 0.05)),
+  )
+  const found = []
+  try {
+    player.pause()
+    for (const t of stamps) {
+      await seekVideo(t)
+      ctx.drawImage(player, 0, 0, sampleW, sampleH)
+      const hit = detectBarInFrame(ctx.getImageData(0, 0, sampleW, sampleH), sampleW, sampleH)
+      if (hit.certain) found.push(Math.round((hit.y * height) / sampleH))
+    }
+  } catch {
+    found.length = 0
+  } finally {
+    try {
+      await seekVideo(saved)
+    } catch {}
+  }
+
+  if (found.length >= 2) {
+    found.sort((a, b) => a - b)
+    const mid = found[Math.floor(found.length / 2)]
+    const spread = found[found.length - 1] - found[0]
+    if (spread <= Math.max(8, height * 0.015) && mid >= height * 0.02 && mid <= height * 0.14) {
+      return { px: evenCrop(mid + 2, height), certain: true }
+    }
+  }
+  return { px: fallback, certain: false }
+}
+
+async function enableCrop() {
+  if (!sourceFile || cutting || detecting) return
+  detecting = true
+  cropToggle.disabled = true
+  cutBtn.disabled = true
+  setStatus(statusEl, '正在查看顶部状态栏…')
+  const resultDetect = await detectStatusBar()
+  cropOn = true
+  cropPx = resultDetect.px
+  cropControls.classList.remove('hidden')
+  cropToggle.textContent = '已选择裁掉顶部状态栏'
+  cropNote.textContent = resultDetect.certain
+    ? `已按画面判断裁掉顶部 ${cropPx} 像素。请先看上方标出的范围，确认后再导出。`
+    : `未能确定状态栏高度，已按常见高度裁掉顶部 ${cropPx} 像素。请先看上方标出的范围，确认后再导出。`
+  syncCropUi()
+  detecting = false
+  cropToggle.disabled = false
+  cutBtn.disabled = false
+  setStatus(statusEl, '')
+}
+
+function disableCrop() {
+  cropOn = false
+  cropPx = 0
+  cropControls.classList.add('hidden')
+  cropMask.classList.add('hidden')
+  cropToggle.textContent = '一键去掉顶部状态栏'
 }
 
 fileInput.addEventListener('change', () => openFile(fileInput.files?.[0]))
@@ -386,3 +608,11 @@ endRange.addEventListener('change', () => {
 
 cutBtn.addEventListener('click', () => cutVideo())
 resetBtn.addEventListener('click', () => resetEditor())
+cropToggle.addEventListener('click', () => enableCrop())
+cropCancel.addEventListener('click', () => disableCrop())
+cropRange.addEventListener('input', () => {
+  cropPx = Number(cropRange.value)
+  syncCropUi()
+})
+player.addEventListener('loadeddata', () => syncCropUi())
+window.addEventListener('resize', () => syncCropUi())

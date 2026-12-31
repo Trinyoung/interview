@@ -86,12 +86,48 @@ body {
   display: none !important;
 }
 
+.stage {
+  position: relative;
+  background: #000;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
 video {
   display: block;
   width: 100%;
   max-height: min(56vh, 480px);
   background: #000;
   border-radius: 10px;
+}
+
+.crop-mask {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding-bottom: 4px;
+  background: rgba(255, 80, 80, 0.38);
+  border-bottom: 2px solid #ff6b6b;
+  pointer-events: none;
+  color: #fff;
+  font-size: 0.75rem;
+}
+
+.crop-box {
+  margin-top: 14px;
+  display: grid;
+  gap: 8px;
+}
+
+.crop-controls label {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 0.88rem;
 }
 
 .meta {
@@ -253,7 +289,8 @@ input[type="range"] {
   }
 
   .actions button,
-  .row button {
+  .row button,
+  .crop-box button {
     width: 100%;
   }
 }
